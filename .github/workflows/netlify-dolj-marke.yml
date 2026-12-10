@@ -1,0 +1,94 @@
+name: Massage Chair dolj Netlify-marke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  paket:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Hamta senaste QR-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          app_commit="$(git log --all -1 --format=%H -- 'deployment/netlify-app-v2/assets/*.qr1.js')"
+          if [ -z "$app_commit" ]; then
+            echo "QR-releasen hittades inte. Ingen uppdatering skapades."
+            exit 1
+          fi
+          echo "Utgar fran QR-release: $app_commit"
+          git restore --source="$app_commit" --worktree -- deployment/netlify-app-v2
+
+      - name: Dolj marke och skapa ZIP
+        run: |
+          python3 - <<'PYBUILD'
+          from pathlib import Path
+          import zipfile
+
+          app = Path('deployment/netlify-app-v2')
+          index = app/'index.html'
+          html = index.read_text(encoding='utf-8')
+
+          marker = 'qfsv-hide-netlify-badge'
+          if marker not in html:
+              assert html.count('</head>') == 1
+              style = '''
+          <style id="qfsv-hide-netlify-badge">
+          iframe#nl-badge-frame[title="Powered by Netlify"] {
+            display: none !important;
+          }
+          </style>
+          '''
+              index.write_text(
+                  html.replace('</head>', style + '</head>'),
+                  encoding='utf-8'
+              )
+
+          assert marker in index.read_text(encoding='utf-8')
+
+          with zipfile.ZipFile(
+              'qfsv-netlify-utan-marke.zip',
+              'w',
+              zipfile.ZIP_DEFLATED
+          ) as archive:
+              for file in sorted(app.rglob('*')):
+                  if file.is_file():
+                      archive.write(
+                          file,
+                          'netlify-app/' + file.relative_to(app).as_posix()
+                      )
+              archive.writestr(
+                  'LAS-MIG.txt',
+                  'Packa upp och dra hela mappen netlify-app till '
+                  'Netlify > qfsv > Deploys. '
+                  'Endast en CSS-regel har lagts till i index.html '
+                  'for att dolja Netlifys badge.'
+              )
+
+          with zipfile.ZipFile('qfsv-netlify-utan-marke.zip') as archive:
+              assert archive.testzip() is None
+
+          print('Paket skapat. Endast index.html har uppdaterats.')
+          PYBUILD
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qfsv-netlify-utan-marke
+          path: qfsv-netlify-utan-marke.zip
+          if-no-files-found: error
+
+      - name: Spara release i GitHub
+        run: |
+          git switch -c "netlify-dolj-marke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add deployment/netlify-app-v2 qfsv-netlify-utan-marke.zip
+          git commit -m "Dolj Netlify-badge i senaste QR-release"
+          git push origin HEAD
