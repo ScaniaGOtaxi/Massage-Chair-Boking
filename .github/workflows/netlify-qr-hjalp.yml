@@ -1,0 +1,201 @@
+name: Massage Chair QR i Hjalp
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  paket:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Hamta senaste sparade appversion
+        shell: bash
+        run: |
+          set -euo pipefail
+          app_commit="$(git log --all -1 --format=%H -- deployment/netlify-app-v2/index.html)"
+          if [ -z "$app_commit" ]; then
+            echo "Ingen sparad appversion hittades."
+            exit 1
+          fi
+          echo "Anvander appversion: $app_commit"
+          git restore --source="$app_commit" --worktree -- deployment/netlify-app-v2
+
+      - name: Installera QR-verktyg
+        run: python -m pip install "qrcode[pil]==8.2"
+
+      - name: Skapa QR-kod och uppdatera Hjalp
+        run: |
+          python - <<'PYBUILD'
+          from pathlib import Path
+          import qrcode
+
+          out = Path('deployment/netlify-app-v2')
+          url = 'https://qfsv.netlify.app/'
+
+          qr = qrcode.QRCode(
+              error_correction=qrcode.constants.ERROR_CORRECT_M,
+              box_size=8,
+              border=4
+          )
+          qr.add_data(url)
+          qr.make(fit=True)
+          qr.make_image(
+              fill_color='black',
+              back_color='white'
+          ).save(out/'qfsv-app-qr.png')
+
+          block = """
+          h('div',{className:'qfsv-help-qr'},
+            h('h3',null,'Öppna appen på en annan enhet'),
+            h('a',{
+              href:'https://qfsv.netlify.app/',
+              target:'_blank',
+              rel:'noopener noreferrer',
+              'aria-label':'Öppna Massage Chair Booking'
+            },h('img',{
+              src:'/qfsv-app-qr.png',
+              alt:'QR-kod till https://qfsv.netlify.app/',
+              width:264,
+              height:264,
+              loading:'lazy'
+            })),
+            h('p',null,'Skanna för att öppna appen'),
+            h('a',{
+              href:'https://qfsv.netlify.app/',
+              target:'_blank',
+              rel:'noopener noreferrer'
+            },'qfsv.netlify.app')
+          ),
+          """
+
+          files = list(out.glob('assets/qfsv-features-v2*.js'))
+          assert files, 'Appens hjälpmodul hittades inte.'
+
+          for p in files:
+              s = p.read_text()
+              assert 'qfsv-help-qr' not in s, 'QR-funktionen finns redan.'
+              marker = '...QFSV_HELP.map'
+              assert s.count(marker) == 1, 'Hjälpfliken kunde inte identifieras.'
+              p.write_text(s.replace(marker, block + marker))
+
+          css = out/'qfsv-features-v2.css'
+          assert css.is_file()
+          css.write_text(css.read_text() + '''
+          .qfsv-help-qr{
+            margin:24px 0;
+            padding:24px 16px;
+            text-align:center;
+            background:#eff6ff;
+            border:1px solid #dce6f5;
+            border-radius:16px;
+          }
+          .qfsv-help-qr h3{
+            margin:0 0 16px;
+            color:#123457;
+            font-size:20px;
+          }
+          .qfsv-help-qr img{
+            display:block;
+            width:264px;
+            height:auto;
+            max-width:100%;
+            margin:0 auto;
+            background:#fff;
+          }
+          .qfsv-help-qr p{
+            margin:16px 0 8px;
+            color:#526b88;
+            line-height:1.6;
+          }
+          .qfsv-help-qr a{
+            color:#2563eb;
+            overflow-wrap:anywhere;
+          }
+          .qfsv-help-qr a:focus-visible{
+            outline:3px solid #93c5fd;
+            outline-offset:4px;
+          }
+          ''')
+
+          names = {
+              p.name: p.stem + '.qr1.js'
+              for p in files
+          }
+          for p in out.rglob('*'):
+              if p.is_file() and p.suffix in ['.js', '.html']:
+                  s = p.read_text()
+                  for old, new in names.items():
+                      s = s.replace(old, new)
+                  p.write_text(s)
+
+          for p in files:
+              p.rename(p.with_name(names[p.name]))
+
+          assert (out/'qfsv-app-qr.png').read_bytes().startswith(
+              b'\x89PNG\r\n\x1a\n'
+          )
+          print('QR-kod och Hjälp uppdaterade.')
+          PYBUILD
+
+      - name: Kontrollera JavaScript
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            node --check "$file"
+          done < <(find deployment/netlify-app-v2 -name '*.js' -print0)
+
+      - name: Skapa komplett ZIP
+        run: |
+          python - <<'PYZIP'
+          from pathlib import Path
+          import zipfile
+
+          out = Path('deployment/netlify-app-v2')
+          with zipfile.ZipFile(
+              'qfsv-netlify-qr.zip',
+              'w',
+              zipfile.ZIP_DEFLATED
+          ) as z:
+              for p in sorted(out.rglob('*')):
+                  if p.is_file():
+                      z.write(
+                          p,
+                          'netlify-app/' + p.relative_to(out).as_posix()
+                      )
+              z.writestr(
+                  'LAS-MIG.txt',
+                  'Packa upp och publicera hela mappen netlify-app '
+                  'under Netlify > qfsv > Deploys. '
+                  'QR-koden finns i Hjalp och oppnar '
+                  'https://qfsv.netlify.app/'
+              )
+
+          with zipfile.ZipFile('qfsv-netlify-qr.zip') as z:
+              assert z.testzip() is None
+          PYZIP
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qfsv-netlify-qr
+          path: qfsv-netlify-qr.zip
+          if-no-files-found: error
+
+      - name: Spara i GitHub
+        run: |
+          git switch -c "netlify-qr-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add deployment/netlify-app-v2 qfsv-netlify-qr.zip
+          git commit -m "Lagg QR-kod till appen i Hjalp"
+          git push origin HEAD
